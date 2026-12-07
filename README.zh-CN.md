@@ -2,15 +2,16 @@
 
 # ImWatchingU
 
-**谁取关了谁，谁悄悄把歌单里的歌删掉了。**
+**谁取关了谁，哪首歌悄悄从歌单里消失了 —— 以及内容被删之前的那份留存。**
 
-一个自托管的社媒账号变更监控工具。它定期轮询各平台的公开主页，把每次结果和上一次的快照做比对，只报告真正发生的变化——歌单里增删了哪首歌、粉丝数动了多少、谁关注了 TA、谁取关了 TA。
+一个自托管的社媒账号监控工具。它定期轮询各平台的公开主页，把每次结果和上一次快照做比对，只报告真正发生的变化：歌单增删了哪首歌、粉丝数动了多少、谁关注了 TA、谁取关了 TA。同时把发过的东西本身留下来 —— 原图、作者互动过的评论、作品 BGM —— 帖子在平台上被删掉之后，内容库里仍然读得到。
 
 [English](README.md) | 简体中文
 
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Playwright](https://img.shields.io/badge/Playwright-1.65-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![iOS](https://img.shields.io/badge/iOS-16%2B-black?logo=apple&logoColor=white)](#ios-客户端)
 [![Dependencies](https://img.shields.io/badge/web%20framework-none-lightgrey)](#为什么不用-web-框架)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -18,26 +19,31 @@
 
 ---
 
-## 它能监控什么
+## 它能做什么
 
 | | 网易云音乐 | 微博 | 抖音 | 小红书 |
 |---|---|---|---|---|
 | 粉丝数 / 关注数 | ✅ | ✅ | ✅ | ⚠️ 需登录 |
 | 歌单歌曲增删 | ✅ | — | — | — |
-| 精确到人（谁关注了 TA / 谁取关了 TA） | ⚠️ 粉丝列表需登录 | ⚠️ 需登录 | ⚠️ 需登录 | ⚠️ 需登录 |
+| 精确到人（谁关注了 TA / 谁取关了 TA） | ⚠️ 关注列表可读，粉丝列表需登录 | ⚠️ 需登录 | ❌ 暂未实现 | ❌ 暂未实现 |
+| 内容归档（正文、原图） | — | ✅ | ✅ | ✅ |
+| 作者互动评论 | — | ✅ | — | — |
+| 作品 BGM | — | — | ✅ | — |
 | 不登录能否使用 | ✅ | ✅ | ✅ | ❌ |
 
-两条设计原则贯穿整个项目：
+三条设计原则贯穿整个项目：
 
 **不编造历史。** 第一次采集只建立基线，不会凭空生成任何"变更"事件。数据库里的每一条记录，都对应一次真实观测到的差异。
 
 **失败要说出来。** 遇到私密主页、登录态过期这类情况，会在运行日志里明确报错，而不是悄悄写个 0 糊弄过去。
 
+**归档只增不删。** 内容一旦入库就永不物理删除；平台上删帖时只改 `state`，正文、原图、评论原样留着。
+
 ## 界面
 
-看板为每个监控目标展示一张卡片：当前数值、近 7 天增减、30 天趋势曲线，以及按时间倒序排列的变更流水。可以点一下立刻巡检、增删改监控目标，也能在网页上直接完成扫码登录，全程不用碰终端。
+看板为每个监控目标展示一张卡片：当前数值、近 7 天增减、30 天趋势曲线。另有几个页签——**内容库**（原图九宫格、单帖详情、评论串）、**音乐**（被监控歌单的播放器）、**变更记录**、**设置**（目标、登录、Token、通知）。可以点一下立刻巡检、增删改监控目标，也能在网页上直接完成扫码登录，全程不用碰终端。
 
-> _截图位置：仓库不含 `data/`（已 gitignore），所以没有附带实际运行截图。_
+> _仓库不含 `data/`（已 gitignore），所以没有附带实际运行截图。_
 
 ## 快速开始
 
@@ -55,8 +61,6 @@ cp config.example.yaml config.yaml
 docker compose up -d --build
 open http://localhost:8080
 ```
-
-8080 被占用的话，改 `docker-compose.yml` 里的端口映射（`"8899:8080"`）。
 
 ### 方式二：本机运行（不用 Docker）
 
@@ -103,6 +107,7 @@ targets:
   enabled: false
   options:
     metrics: [followers, following]
+    archive: true              # 留存正文、原图、作者互动评论
 
 - name: douyin-someone
   platform: douyin
@@ -110,6 +115,7 @@ targets:
   enabled: false
   options:
     metrics: [followers, following]
+    archive: true              # 图文、视频封面、BGM
 
 - name: xhs-someone
   platform: xiaohongshu
@@ -117,6 +123,7 @@ targets:
   enabled: false
   options:
     metrics: [followers, following]
+    archive: true              # 笔记、原图
 ```
 
 `config.yaml` 本身是 gitignore 的——里面是你的真实账号 id。仓库里只跟踪 `config.example.yaml`。
@@ -127,9 +134,10 @@ targets:
 |---|---|---|
 | `watch_playlists` | `all` 或 `["<id>", ...]` | 盯哪些歌单，逐首歌曲比对 |
 | `metrics` | `followers`、`following`、`posts`、`works`、`likes`、`notes` | 数值型指标。可用项因平台而异——微博有 `posts`，抖音有 `works`/`likes`，小红书有 `notes` |
-| `people` | `following`、`followers` | 精确到人，产生"某某关注了 TA""某某取关了 TA"这类事件 |
+| `people` | `following`、`followers` | 精确到人，产生"某某关注了 TA""某某取关了 TA"这类事件。**只有网易云和微博实现了**；给抖音、小红书配上只会每轮多出一条"暂不支持" |
 | `max_users` | 整数，默认 500 | 列表最多读多少人。日志会明确标注实际读取数量 |
-| `ignore_empty` | 布尔，默认 true | 跳过空歌单，避免新建歌单时刷屏 |
+| `archive` | 布尔，默认 true | 微博 / 抖音 / 小红书是否留存正文、图片、评论、BGM |
+| `ignore_empty` | 布尔，默认 true | 跳过新建的空歌单，避免刚建就刷屏 |
 
 ### 数据变动推送（微信 / Bark）
 
@@ -197,15 +205,6 @@ docker compose exec socialwatch curl -s -o /dev/null -w '%{http_code}\n' --max-t
    `--add-host=host.docker.internal:host-gateway`。另外很多代理只监听 `127.0.0.1`，
    容器里连不到，需要让代理监听 `0.0.0.0` 或改用第一条方案。
 
-Docker 用户把密钥写进项目根目录的 `.env` 即可（`.env` 已 gitignore）：
-
-```bash
-SW_NOTIFY_SERVERCHAN_KEY=SCTxxxxxxxx
-SW_NOTIFY_BARK_KEY=xxxxxxxx
-```
-
-然后 `docker compose up -d --build` 重建生效。本机运行则先 `export` 这些变量。
-
 配置好后可以用一条命令验证链路（不会跑巡检、不会产生假变更）：
 
 ```bash
@@ -214,8 +213,6 @@ SW_NOTIFY_BARK_KEY=xxxxxxxx
 ```
 
 网页通知面板里的「测试」按钮失败时，会自动做一次连通性探测，直接告诉你是哪个域名不通。
-
-Bark 的终点是 iPhone 通知中心，**不是微信**；要进微信请用 Server酱通道。Server酱免费版每天只有 5 条，如果监控目标很多、变更频繁，建议加大 `poll_interval_minutes` 或只开启部分通道。
 
 ## 登录
 
@@ -239,6 +236,83 @@ docker compose restart                              # 容器自动注入
 
 会话会过期（通常几周，抖音更短）。`cli.py status` 会显示各平台的登录状态，以及连续失败的目标。
 
+## 内容归档
+
+对微博、抖音、小红书，除了数字变化，程序还会把发出来的东西本身存下来。
+
+- **正文** —— 纯文本 + 原始 HTML（保留表情）、发布时间、互动数、转发原文。
+- **图片落盘，不进 SQLite** —— 微博单张原图能到 4126×5556、4.6MB，塞进库会让每次查询都被大 BLOB 拖慢；库里只存相对路径、体积、校验和。
+- **原图优先** —— 小红书详情页默认给的是 1080 宽压缩档（约 186KB），采集端会反推 `ci.xiaohongshu.com` 上的真原图（4284×5712、约 4.4MB），HEIC 按原像素转 JPEG。历史存量可以用 `cli.py upgrade-media` 重新拉一遍。
+- **评论只留作者互动过的** —— 热门帖能有 725 条评论，全抓必触发风控。只保留作者本人回复、作者点赞、以及作者回复之下的追评。
+- **抖音 BGM** —— 图文和视频作品的背景音乐一并下载归档，内容库里可以直接播。
+
+### 三种状态，不是两种
+
+| 状态 | 含义 |
+|---|---|
+| `alive` | 平台仍可见 |
+| `deleted` | 确认已删除（微博 `/ajax/statuses/show` 返回 `error_code=20101`） |
+| `hidden` | 抓取窗口之外，无法判定存活——微博 `mymblog` 有硬上限，实测 `statuses_count=90` 但只有前 45 条可翻 |
+
+把 `hidden` 并进 `deleted`，就会把"抓不到"报成"被删了"。这个区分是刻意的。
+
+删帖不会删归档行：图片、正文、评论都还在。
+
+## 音乐
+
+被监控的网易云歌单同时是一个音乐库。
+
+- 歌单与歌曲元数据全部读本地快照——不打上游、零延迟，1033 首的歌曲表也不会塞进 `/api/state`。
+- 只有点开要播放时才实时打 `weapi` 换地址：链接带时效签名，必须现用现取，不能缓存。
+- 上游给的是 `http://` CDN，这里统一升级成 `https://`，iOS ATS 不用放行明文域名，`AVPlayer` 直接能播。
+- 歌词走同一个接口，带时间轴，喂给播放器的滚动歌词。
+
+## iOS 客户端
+
+`ios/` 是一个 SwiftUI App（iOS 16+，`SocialWatch.xcodeproj`），连的是同一套 HTTP API。
+
+- 看板卡片与变更流水
+- 内容库：九宫格 → 详情，双指缩放、渐进式解码、保存到相册
+- 全屏播放器：封面、滚动歌词、后台播放与锁屏控制
+- 抖音式的沉浸式上下滑 feed，逐帖播 BGM
+- 本地缓存与启动探针，冷启动不闪空页
+- Token 只存在本机，App 不保存密码
+
+服务器地址填一次即可（形如 `jeoi.tech:5671`）。裸 IP / `localhost` 按内网明文 HTTP 处理，域名强制走 HTTPS。
+
+## 访问鉴权
+
+默认**不启用**：没配 Token 时接口照旧开放，方便本机试用，也避免升级时把自己锁在门外。配好第一枚 Token 后自动转为强制鉴权，所有 `/api/*` 都需要凭证。
+
+| 客户端 | 凭证 | 原因 |
+|---|---|---|
+| App / 脚本 | `Authorization: Bearer sw_...` | 干净，不受浏览器策略影响 |
+| 网页 | `sw_session` HttpOnly Cookie | `<img src="/api/archive/media">` 是浏览器原生加载，发不出自定义请求头，只能靠 Cookie |
+
+三个豁免：`/api/health`（容器 healthcheck 带不了 Token）、`/api/auth/status`（前端启动时先问要不要弹登录框）、`/api/auth/login`（登录本身不能要求已登录）。
+
+Token 明文只在签发那一刻出现，服务端只存 sha256 哈希，写在 `data/auth.json`。服务端按文件指纹自动重读，宿主机上签发/吊销会立刻反映到容器内，不用重启。
+
+```bash
+imwatching token issue  -n iphone-14pro --note "主力机"   # 明文只显示一次
+imwatching token list                                     # 只看得到名称和时间
+imwatching token revoke -n iphone-14pro                   # 立即生效，网页 Cookie 同时失效
+imwatching token disable                                  # 临时关门
+```
+
+## 部署
+
+内置的 compose 只有一个服务，正式环境前面必须挂反代。
+
+```
+手机 / 浏览器 ──HTTPS──> Caddy :443 ──HTTP(回环)──> socialwatch :8080
+```
+
+- 容器端口绑到回环（`127.0.0.1:8080:8080`），公网端口交给反代。把明文 HTTP 发布出去，等于让凭证在公网上裸奔。
+- `deploy/Caddyfile.example` 与 `deploy/README.md` 给了 TLS 终结、HTTP→HTTPS 跳转和上线检查清单。
+
+本项目的实际部署是一台 iStoreOS NAS：容器在 `127.0.0.1:8891`，Caddy 用 acme.sh 手动签的证书对外服务 `jeoi.tech:5671`。注意：Caddyfile 里写成 `tls <cert> <key>` 时 **Caddy 不会自动续期**，续期是 acme.sh 的 cron 在负责，且前提是 80/443（或 DNS-01 钩子）可达；这两个端口不通，证书到期就真的到期了。
+
 ## 命令一览
 
 | 命令 | 说明 |
@@ -250,6 +324,9 @@ docker compose restart                              # 容器自动注入
 | `cli.py resolve 平台 链接` | 把主页链接解析成配置里的 id |
 | `cli.py login 平台` | 交互式登录，保存 cookie |
 | `cli.py export-state` | 汇总会话到 `state.json` |
+| `cli.py upgrade-media` | 把小红书归档里的压缩档重拉成真原图 |
+| `cli.py notify-test` | 验证推送链路 |
+| `cli.py token issue/list/revoke/disable/enable` | 管理访问 Token |
 
 完整写法是 `python -m imwatching.cli <子命令>`。安装成包之后也可以直接用 `imwatching <子命令>`。
 
@@ -260,9 +337,18 @@ docker compose restart                              # 容器自动注入
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 看板页面 |
-| GET | `/api/state` | 全量状态：卡片、事件、运行记录、登录态 |
+| GET | `/api/state` | 全量状态：卡片、事件、运行记录、登录态、归档概况（8 秒缓存） |
 | GET | `/api/events` | 变更事件，支持 `?limit=` `?target=` `?platform=` 过滤 |
 | GET | `/api/health` | 健康检查：连续失败 ≥3 次的目标会列出 |
+| GET | `/api/archive/list` | 归档列表，游标分页，支持 `?target=` `?platform=` `?state=` |
+| GET | `/api/archive/item` | 单条内容详情，含图片与评论 |
+| GET | `/api/archive/media` | 图片原图 / 缩略图，支持 `ETag` 与 304 |
+| GET | `/api/archive/audio` | 作品 BGM 流，支持 Range |
+| GET | `/api/music/playlists` | 被监控歌单及曲目数 |
+| GET | `/api/music/songs` | 某歌单的歌曲表（读快照） |
+| GET | `/api/music/url` | 按歌曲 id 取临时播放地址 |
+| GET | `/api/music/lyric` | 带时间轴的歌词 |
+| GET | `/api/img` | 头像/封面图片代理，带域名白名单与逐跳重定向校验 |
 | POST | `/api/check` | 手动触发巡检，body 可传 `{"target": "平台:id"}` 只跑某个 |
 | POST | `/api/login/start` | 启动扫码登录会话 |
 | GET | `/api/login/status` | 查询登录会话状态 |
@@ -271,84 +357,28 @@ docker compose restart                              # 容器自动注入
 | POST | `/api/targets` | 新增目标 |
 | PUT | `/api/targets/{idx}` | 修改目标（启停、选项） |
 | DELETE | `/api/targets/{idx}` | 删除目标（历史记录保留） |
-| GET | `/api/auth/status` | 是否需要登录、当前是否已通过（豁免） |
-| POST | `/api/auth/login` | 用 Token 换 HttpOnly Cookie |
-| POST | `/api/auth/logout` | 清除 Cookie |
-| GET | `/api/auth/tokens` | Token 清单（不含哈希） |
-| POST | `/api/auth/tokens/issue` | 签发新 Token，明文只返回一次 |
-| POST | `/api/auth/tokens/revoke` | 吊销指定 Token |
+| GET / POST | `/api/auth/*` | 登录状态、换 Cookie、Token 签发与吊销 |
+| GET / POST | `/api/notify*` | 通知状态、保存、测试、连通性探测 |
 
 配置变更采用**原子写入**——先写临时文件、校验、再原地替换，写到一半崩溃也不会损坏 `config.yaml`。
-
-## 访问鉴权
-
-默认**不启用**：没配 Token 时接口照旧开放，方便本机试用，也避免升级时把自己锁在门外。
-
-配好第一枚 Token 后自动转为强制鉴权，所有 `/api/*` 都需要凭证。三个豁免：
-
-| 路径 | 为什么豁免 |
-|---|---|
-| `/api/health` | Docker healthcheck 在容器内请求，带不了 Token。未鉴权时只回 `{"ok":true,"auth_required":true}`，不泄漏目标数量与登录态 |
-| `/api/auth/status` | 前端启动时先问「要不要弹登录框」，否则会先闪一串 401 |
-| `/api/auth/login` | 登录本身当然不能要求已登录 |
-
-### 两种凭证
-
-| 客户端 | 凭证 | 原因 |
-|---|---|---|
-| App / 脚本 | `Authorization: Bearer sw_...` | 干净，不受浏览器策略影响 |
-| 网页 | `sw_session` HttpOnly Cookie | `<img src="/api/archive/media">` 是浏览器原生加载，发不出自定义请求头，只能靠 Cookie |
-
-Cookie 是 `HttpOnly` + `SameSite=Lax`，前端 JS 读不到，XSS 也偷不走。
-Token 明文只在签发那一刻出现在终端，之后服务端只存 sha256 哈希。
-
-### 管理 Token
-
-```bash
-# 签发（明文只显示这一次）
-docker exec socialwatch python -m imwatching.cli token issue -n iphone-14pro --note "主力机"
-
-# 列出（看得到名称和时间，看不到 token 本身）
-docker exec socialwatch python -m imwatching.cli token list
-
-# 吊销 —— 立即生效，网页 Cookie 同时失效，无需重启容器
-docker exec socialwatch python -m imwatching.cli token revoke -n iphone-14pro
-
-# 临时关闭 / 重新启用（要关得显式操作，删掉最后一枚 Token 不会自动关门）
-docker exec socialwatch python -m imwatching.cli token disable
-docker exec socialwatch python -m imwatching.cli token enable
-```
-
-为什么必须走命令行：第一次签发时还没有任何凭证，网页端自己都进不去。
-命令行是唯一的 bootstrap 入口。
-
-Token 清单存在 `data/auth.json`（已在 `.gitignore` 里），改完不需要重启 ——
-服务端按文件指纹自动重读，宿主机上签发/吊销会立刻反映到容器内。
-
-### 挂到公网
-
-见 `deploy/README.md`，含 Caddy 反代配置与上线验证清单。
-
-要点：**不要把 `8080` 发布到 `0.0.0.0`**。本服务内部是明文 HTTP，
-直接对外等于让凭证明文上网、绕过 TLS。`docker-compose.yml` 已默认绑
-`127.0.0.1:8080`，外部访问一律走反代。
 
 ## 数据存储
 
 `data/watch.db`，SQLite，WAL 模式 + 30 秒 busy timeout：
 
-- `snapshot` —— 每次采集的原始数值与歌曲 id 列表，用于比对和画趋势线
+- `snapshot` —— 每次采集的原始数值与歌曲 id 列表，用于比对和画趋势线。与上一条完全相同的 detail 存成 NULL，读取时回溯最近的非空行：歌单歌曲表单份约 90KB，几十轮不变，这一条把库里绝大部分冗余消掉了
 - `event` —— 一条真实变更一行，例如 `2026-11-17 09:12 · 歌单「深夜」· 移除「某首歌」— 歌手（专辑）`，或 `粉丝数 1000 → 1012（+12）`
 - `run_log` —— 每轮巡检的成功/失败与耗时，方便排查
+- `content` / `content_media` / `content_comment` / `content_music` —— 归档
 
-把 `config.yaml` 和 `data/` 一起拷到另一台机器，就能接着跑。
+图片落在 `data/archive/<目标>/<post_id>/<seq>.jpg`（可用 `SW_ARCHIVE_ROOT` 指到别的盘）。把 `config.yaml` 和 `data/` 一起拷到另一台机器，就能接着跑。
 
 ## 项目结构
 
 ```
 ImWatchingU/
 ├── imwatching/                # 核心包
-│   ├── config.py              # 统一的路径解析（配置/数据/前端都在这里定位）
+│   ├── config.py              # 统一的路径解析（配置/数据/前端/归档都在这里定位）
 │   ├── cli.py                 # 命令行入口
 │   ├── webapp.py              # Web 服务（纯标准库 HTTP）+ JSON API
 │   ├── loginsession.py        # 网页扫码登录：Xvfb + 有界面浏览器 + 实时截图
@@ -358,12 +388,20 @@ ImWatchingU/
 │   ├── core/                  # 与平台无关的领域逻辑
 │   │   ├── engine.py          #   变更比对与事件生成
 │   │   ├── store.py           #   SQLite 存储层（WAL 模式）
-│   │   └── report.py          #   报表数据聚合
+│   │   ├── report.py          #   报表数据聚合
+│   │   ├── archive.py         #   归档表结构与媒体落盘
+│   │   ├── archive_collect.py #   各平台的帖子采集
+│   │   ├── archive_query.py   #   归档读取（供 API）
+│   │   ├── media_upgrade.py   #   压缩档重拉为原图
+│   │   ├── music.py           #   歌单读取、播放地址、歌词
+│   │   ├── thumbs.py          #   缩略图生成
+│   │   └── auth.py            #   Token 清单、Cookie、校验
 │   └── platforms/             # 平台采集适配
 │       ├── browser.py         #   浏览器会话层（抖音/微博/小红书）
 │       ├── netease.py         #   网易云歌单与歌曲采集
 │       ├── netease_social.py  #   网易云关注 / 粉丝列表（AES-CBC + RSA）
 │       └── weibo_social.py    #   微博关注 / 粉丝列表
+├── ios/SocialWatch/           # SwiftUI 客户端（iOS 16+）
 ├── web/index.html             # 看板前端（无构建步骤，改完刷新即生效）
 ├── scripts/verify_docker.py   # Docker 配置静态校验
 ├── config.example.yaml        # 配置样例
@@ -372,7 +410,7 @@ ImWatchingU/
 └── pyproject.toml
 ```
 
-分层思路：`core/` 不依赖任何具体平台，`platforms/` 只管"怎么把数据抓回来"，比对、存储、报表这些逻辑与平台无关的部分都放在 `core/`。新增一个平台时，只需要在 `platforms/` 下加一个采集模块。
+分层思路：`core/` 不依赖任何具体平台，`platforms/` 只管"怎么把数据抓回来"，比对、存储、归档、报表这些逻辑与平台无关的部分都放在 `core/`。新增一个平台时，只需要在 `platforms/` 下加一个采集模块。
 
 ### 为什么不用 Web 框架
 
@@ -386,11 +424,10 @@ ImWatchingU/
 | `SW_BROWSER_CHANNEL` | `chrome` | 设为空字符串则用 Playwright 自带的 Chromium（容器内用） |
 | `SW_BROWSER_NO_SANDBOX` | 未设置 | 设为 `1` 加 `--no-sandbox`（以 root 运行时需要） |
 | `SW_STATE_FILE` | `data/state.json` | 注入的登录态 |
-| `SW_NOTIFY_SERVERCHAN_KEY` | 未设置 | Server酱 Turbo SendKey，推送到微信 |
-| `SW_NOTIFY_BARK_KEY` | 未设置 | Bark device key，推送到 iPhone |
-| `SW_NOTIFY_BARK_SERVER` | `https://api.day.app` | 自建 Bark 服务地址 |
-| `SW_NOTIFY_PROXY` | 未设置 | 访问推送服务的 HTTP 代理 |
-| `SW_DASHBOARD_URL` | 未设置 | 看板地址，通知末尾附链接 |
+| `SW_ARCHIVE_ROOT` | `data/archive` | 原图与音频的落盘位置 |
+| `SW_AUTH_FILE` | `data/auth.json` | Token 清单（只存 sha256） |
+| `SW_PUBLIC_BASE_URL` | 未设置 | 对外基址，用于生成分享链接 |
+| `SW_NOTIFY_*` | 未设置 | Server酱 / Bark 密钥、代理、看板地址 |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | 看板监听地址 |
 
 ## 容器化的几个坑
@@ -404,12 +441,13 @@ ImWatchingU/
 | **跑完容器，宿主机登录态没了** | Linux Chromium 会覆写 macOS 的 profile（cookie 加密格式不同）。容器用 `data/browser_container`，宿主机用 `data/browser` |
 | bind mount 上的文件不能 rename | 改成"写临时文件 → 校验 → 原地覆盖" |
 | SQLite 报 database is locked | 开启 WAL 模式 + `busy_timeout=30000` |
+| 归档写入把 Web 查询全堵住 | 归档连接改成 autocommit，不包大事务；否则一轮十几分钟都持着写锁 |
 | 浏览器 profile 被占用 | 巡检、登录检测、账号解析、失败重试各用独立 profile 目录 |
 | 镜像和 Playwright 版本对不上 | `playwright==1.65.0` 与 `mcr.microsoft.com/playwright/python:v1.65.0-noble` 严格对应 |
 
 profile 隔离这条尤其值得重复一遍：宿主机和容器共用 `data/browser` 会让**两边**的登录态同时失效，因为两套 Chromium 的 cookie 加密方式不一样。
 
-实测数据（Mac mini）：镜像 3.8GB 磁盘占用 / 1.1GB 实际内容，首次构建约 10 分钟，之后有层缓存约 3 秒；容器空闲时 34MB 内存、0.02% CPU；三个平台跑一轮巡检约 35–40 秒。
+实测（Mac mini）：镜像 2.6GB，首次构建约 10 分钟，之后有层缓存几秒；Chromium 常驻时容器内存约 1GB；四个目标（其中三个带归档）跑一轮巡检约 60–70 秒。
 
 ## 定时运行
 
@@ -430,11 +468,14 @@ launchctl unload ~/Library/LaunchAgents/com.socialwatch.plist
 ## 注意事项
 
 - **巡检间隔别低于 30 分钟。** 这四个平台都对高频访问敏感，请求太密会触发风控，整轮直接失败。
-- **小红书必须登录**，而且会话通常几周就过期。
+- **小红书必须登录**，而且会话通常几周就过期。过期后每轮都报 "登录态已失效"，直到你重新扫码。
 - **抖音的 sec_uid 不是抖音号。** 用 `cli.py resolve` 从主页链接解析。
+- **精确到人只覆盖网易云和微博。** 抖音、小红书没有可用的列表采集，配了 `people` 只会每轮多两条失败日志。
+- **歌单被清空会表现为整批删除。** 这是"真删了"的正确读数；但上游偶发返回空列表时看起来完全一样——如果几百首被删、一小时后又原样加回，先在 App 里核对一下再信。
 - **网易云偶尔拿不到歌曲名。** 未登录时少数歌曲会显示为 `歌曲(id 12345)`，id 本身是准确的。
 - **大号粉丝列表是限量读取，不是全量。** 千万粉的账号不可能完整枚举，日志里始终会写明实际读了多少条。
 - **私密主页会被标注，不会瞎猜。** 对方隐藏了关注列表，程序照常记录数字，并明确说明列表本身不可见。
+- **归档里是别人公开发布的内容**，而且常常是全分辨率原图。它跑在你自己的盘上、用你自己的 Token；别重新发布，也别把链接发出去。
 - **仅供个人观察公开数据**，别拿去做批量采集或商用。
 
 ## License

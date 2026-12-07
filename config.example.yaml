@@ -15,7 +15,9 @@
 #   * 原文与评论存 SQLite（data/watch.db 的 content / content_comment 表）
 #   * 图片存文件系统（data/archive/<平台_uid>/<帖子id>/01.jpg），不塞进数据库
 #   * 画质：微博取 largest（/large/ 路径，实测 4126×5556、单张 3–7MB）；
-#     小红书取详情页 imageList 的原图（实测 1920×2560、单张 300–800KB）
+#     小红书反推 ci.xiaohongshu.com 的真原图（实测 4284×5712、单张约 4.4MB，
+#     HEIC 按原像素转 JPEG）。详情页默认给的 1080 宽压缩档只作兜底，
+#     历史存量可用 `cli.py upgrade-media` 重拉。
 #   * 只增不删：平台上删帖后存档保留，仅标记 state=deleted，前端灰显+删除线
 #   * 微博 mymblog 有硬上限（实测只有前 45 条可翻），窗口外的内容标 hidden
 #     而非 deleted —— "抓不到"不等于"被删了"
@@ -84,7 +86,7 @@ targets:
   enabled: false
   options:
     metrics: [followers, following]
-    # people: [following, followers]    # 需先 login douyin
+    # 抖音/小红书的关注、粉丝列表采集尚未实现，配 people 只会每轮多两条失败日志
 
 - name: 示例-小红书某账号
   platform: xiaohongshu
@@ -92,4 +94,4 @@ targets:
   enabled: false
   options:
     metrics: [followers, following]
-    # 归档会自动开详情页补全多图，无需额外配置
+    # 归档会自动开详情页补全多图；关注/粉丝列表采集尚未实现
