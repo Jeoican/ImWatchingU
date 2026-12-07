@@ -108,6 +108,12 @@ def list_playlists(uid: str) -> list[dict]:
 
 
 def playlist_track_ids(playlist_id: str) -> tuple[list[str], dict]:
+    """取歌单曲目 id 列表。
+
+    返回的 meta 里带 degraded/error 标记：上游风控时经常返回 200 但
+    trackIds 为空（或 code=404），这类"假空"如果当成真删，就会在下一层
+    生成上百条 track_removed。这里先把不可信标出来，由 engine 决定不动基线。
+    """
     d = _get(f"https://music.163.com/api/v6/playlist/detail?id={playlist_id}")
     p = d.get("playlist") or {}
     ids = [str(t["id"]) for t in (p.get("trackIds") or []) if t.get("id")]
@@ -120,6 +126,18 @@ def playlist_track_ids(playlist_id: str) -> tuple[list[str], dict]:
     # 若 trackIds 缺失但 tracks 有内容，退化处理
     if not ids and p.get("tracks"):
         ids = [str(t["id"]) for t in p["tracks"]]
+    code = d.get("code")
+    try:
+        expected = int(p.get("trackCount") or 0)
+    except (TypeError, ValueError):
+        expected = 0
+    if code not in (None, 200):
+        meta["degraded"] = True
+        meta["error"] = f"歌单曲目接口 code={code}"
+    elif not ids and expected > 0:
+        # 声明有 101 首却一首没返回 —— 典型的风控/登录态失效表现
+        meta["degraded"] = True
+        meta["error"] = f"trackIds 为空但 trackCount={expected}"
     return ids, meta
 
 
@@ -183,7 +201,7 @@ def fetch(uid: str) -> dict:
     for p in playlists:
         ids, meta = playlist_track_ids(p["id"])
         names = song_details(ids) if ids else {}
-        result["playlists"].append({
+        item = {
             "id": p["id"],
             "name": meta.get("name") or p["name"],
             "cover": p.get("cover"),
@@ -200,6 +218,11 @@ def fetch(uid: str) -> dict:
                 }
                 for sid in ids
             },
-        })
+        }
+        if meta.get("degraded"):
+            # 让 engine 知道这轮数据不可信：不生成事件、不覆盖基线
+            item["degraded"] = True
+            item["error"] = meta.get("error")
+        result["playlists"].append(item)
         time.sleep(0.5)
     return result

@@ -15,6 +15,10 @@
 #   4. request_body max_size：本项目上传只有截图，笼统给 8MB 够用；
 #      不设的话 Caddy 默认 100MB，被打时容易吃内存。
 #   5. 关闭上游的 response buffering 不是必须；图片走 Range，Caddy 会透传。
+#   6. 超时只兜「永不返回」：/api/img 多跳最长 36s、登录态检测会启 Chromium，
+#      response_header_timeout 别设到 30s 以下，否则会误杀这两条链路。
+#   7. 站点块里不能写 timeouts —— 那是全局 servers 选项（unrecognized
+#      directive）。要让全站生效请放进全局块，但会影响同机所有站点，慎用。
 
 # ---------- 站点 ----------
 sw.example.com {
@@ -23,9 +27,12 @@ sw.example.com {
 	reverse_proxy socialwatch:8080 {
 		# 后端是单进程 http.server，并发一般。给个合理超时，
 		# 避免一次大图下载把连接长期占住（原图 3–7MB，局域网/4G 都够）。
+		# dial_timeout 管连不上；response_header_timeout 管「连上了但永不回包」。
+		# 注意：这里不要写 read_timeout，它限制的是整个响应体的读取时长，
+		# 慢速下大图容易被腰斩。
 		transport http {
-			read_timeout 60s
 			dial_timeout 5s
+			response_header_timeout 90s
 		}
 	}
 
@@ -36,6 +43,8 @@ sw.example.com {
 
 	# 安全响应头。注意：不要加 X-Frame-Options: DENY 之外的严格 CSP，
 	# 前端是单文件内联 script/style，加 CSP 会把页面自己拦掉。
+	# includeSubDomains 只在「该域下所有子域都已上 HTTPS」时才加，
+	# 否则会把还没配证书的子域一起锁死。
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"

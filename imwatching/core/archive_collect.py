@@ -322,6 +322,7 @@ def collect_weibo(page, target_key: str, uid: str, conn,
 
     seen_ids: set[str] = set()
     page_no = 1
+    reached_end = False
     while page_no <= max_pages:
         try:
             raw = page.evaluate(
@@ -340,6 +341,8 @@ def collect_weibo(page, target_key: str, uid: str, conn,
         d = json.loads(raw[1])
         lst = (d.get("data") or {}).get("list") or []
         if not lst:
+            # 空页可能是真的到底，也可能是被风控兜成空 —— 保守按"未到底"处理，
+            # 只影响消失判定的范围，不会把内容误标 hidden
             break
         stats["pages"] = page_no
         for s in lst:
@@ -354,12 +357,14 @@ def collect_weibo(page, target_key: str, uid: str, conn,
                         target_key, uid, s, pid)
         # 最后一页返回的条数少于常规页容量就说明到底了
         if len(lst) < 15:
+            reached_end = True
             break
         page_no += 1
         time.sleep(0.6)  # 翻页间隔，避免风控
 
-    # 存档里活着、但这轮没出现在列表里的 → 标 hidden（不判死）
-    hidden = _mark_vanished(conn, target_key, "weibo", seen_ids)
+    # 存档里活着、但这轮没出现在列表里的 → 标 hidden（不判死）。
+    # 只有真的翻到底才算"全量窗口"，否则只在本轮看过的范围内判定。
+    hidden = _mark_vanished(conn, target_key, "weibo", seen_ids, complete=reached_end)
     stats["hidden"] = hidden
     return stats
 
@@ -541,18 +546,43 @@ def _is_author_interaction(c: dict, author_uid: str) -> bool:
 
 
 # ---------------------------------------------------------------- 存活判定
-def _mark_vanished(conn, target_key: str, platform: str, seen_ids: set[str]) -> int:
+def _mark_vanished(conn, target_key: str, platform: str, seen_ids: set[str],
+                   complete: bool = True) -> int:
     """这轮没出现的存档内容标 hidden。
 
     不标 deleted：微博只给前 45 条，第 46 条起"看不到"不等于"已删除"。
     真正的删除判定走 probe_deleted() 主动查证。
+
+    complete=False（本轮只翻了前几页 / 小红书只抓前 12 条）时，
+    只在本轮**实际看过的窗口内**做消失判定：窗口 = 本轮抓到的最早一条
+    的发布时间及其之后。窗口外的老内容一律不动 —— 否则一次风控截断
+    会把几十条仍在线的旧内容集体误标 hidden（本项目实测发生过）。
     """
     if not seen_ids:
         return 0
-    rows = conn.execute(
-        "SELECT post_id FROM content WHERE target_key=? AND platform=? AND state='alive'",
-        (target_key, platform),
-    ).fetchall()
+    ids = list(seen_ids)
+    if complete:
+        rows = conn.execute(
+            "SELECT post_id FROM content WHERE target_key=? AND platform=? AND state='alive'",
+            (target_key, platform),
+        ).fetchall()
+        since = None
+    else:
+        # 用本轮命中内容的 posted_at 最小值当窗口下界；全是 NULL 就不判定
+        marks = ",".join("?" * len(ids))
+        row = conn.execute(
+            f"SELECT MIN(posted_at) AS m FROM content "
+            f"WHERE target_key=? AND platform=? AND post_id IN ({marks})",
+            (target_key, platform, *ids),
+        ).fetchone()
+        since = row["m"] if row else None
+        if not since:
+            return 0
+        rows = conn.execute(
+            "SELECT post_id FROM content WHERE target_key=? AND platform=? AND state='alive' "
+            "AND posted_at IS NOT NULL AND posted_at >= ?",
+            (target_key, platform, since),
+        ).fetchall()
     checked = 0
     for r in rows:
         if r["post_id"] not in seen_ids:
@@ -636,6 +666,7 @@ def collect_douyin(page, target_key: str, sec_uid: str, conn,
 
     seen_ids: set[str] = set()
     cursor = "0"
+    reached_end = False
     for _ in range(max_posts // 18 + 2):
         try:
             raw = page.evaluate(
@@ -672,12 +703,17 @@ def collect_douyin(page, target_key: str, sec_uid: str, conn,
             seen_ids.add(pid)
             _ingest_douyin_one(page, conn, media_root, budget, stats,
                                target_key, sec_uid, a, pid)
-        if len(seen_ids) >= max_posts or not d.get("has_more"):
+        if len(seen_ids) >= max_posts:
+            break
+        if not d.get("has_more"):
+            # 服务端明确说没有下一页 = 真的翻到了底
+            reached_end = True
             break
         cursor = str(d.get("max_cursor") or 0)
         time.sleep(0.7)  # 翻页间隔，避免风控
 
-    stats["hidden"] = _mark_vanished(conn, target_key, "douyin", seen_ids)
+    stats["hidden"] = _mark_vanished(conn, target_key, "douyin", seen_ids,
+                                     complete=reached_end)
     return stats
 
 
@@ -1022,5 +1058,8 @@ def collect_xiaohongshu(page, target_key: str, uid: str, conn,
         #    小红书作者点赞字段在详情页 comments 里，需额外接口，后续再补）
         time.sleep(0.6)
 
-    stats["hidden"] = _mark_vanished(conn, target_key, "xiaohongshu", seen_ids)
+    # 小红书每次只抓前 max_notes 条（首页卡片），永远不算"全量窗口"：
+    # 只在本次看到的时间范围内判定消失，第 13 条以后的老笔记一律不动。
+    stats["hidden"] = _mark_vanished(conn, target_key, "xiaohongshu", seen_ids,
+                                     complete=False)
     return stats

@@ -53,6 +53,9 @@ log = logging.getLogger("imwatching.webapp")
 # 鉴权实例：进程内单例，token 清单改动后调 invalidate() 让下次读盘
 AUTH = auth.AuthStore(config.auth_file())
 
+#: 登录失败退避（按来源 IP，纯进程内存）。挡住脚本对 /api/auth/login 的无限重试。
+_LOGIN_GUARD = auth.LoginThrottle(limit=5, base=2.0, max_delay=900.0)
+
 #: 不需要鉴权的接口。
 #: - /api/health：Docker healthcheck 在容器内请求，带不了 token
 #: - /api/auth/login：登录本身当然不能要求已登录
@@ -72,7 +75,39 @@ _check_thread_state: dict = {"running": False, "started_at": None, "finished_at"
 _img_cache: dict[str, tuple[bytes, str, float]] = {}
 _img_cache_lock = threading.Lock()
 _IMG_TTL = 6 * 3600   # 图片 URL 通常带签名且有效期内不变，缓存 6 小时
-_IMG_MAX = 400        # 最多缓存 400 张，超出清理最早的一批
+_IMG_MAX = 400        # 条数上限
+_IMG_MAX_BYTES = 8 * 1024 * 1024   # 单张上限：超过直接放弃（不缓存、不回传）
+_IMG_CACHE_BYTES = 64 * 1024 * 1024  # 缓存总量上限：LRU 淘汰到此值以下
+_img_cache_bytes = 0
+
+
+def _img_cache_put(url: str, data: bytes, ctype: str, at: float) -> None:
+    """写入图片缓存，按「条数 + 总字节」双上限淘汰。
+
+    只限条数是不够的：400 张微博原图最坏 1.6GB，远超容器 2G 的 memory
+    限制（还要给 Chromium 留 512MB）。这里按 LRU 顺序淘汰到 64MB 以内。
+    """
+    global _img_cache_bytes
+    size = len(data)
+    with _img_cache_lock:
+        old = _img_cache.pop(url, None)
+        if old:
+            _img_cache_bytes -= len(old[0])
+        # 重新插入到末尾，维持 LRU 顺序（dict 保序）
+        _img_cache[url] = (data, ctype, at)
+        _img_cache_bytes += size
+        # 先按条数淘汰
+        while len(_img_cache) > _IMG_MAX:
+            k, v = next(iter(_img_cache.items()))
+            _img_cache.pop(k, None)
+            _img_cache_bytes -= len(v[0])
+        # 再按总字节淘汰
+        while _img_cache_bytes > _IMG_CACHE_BYTES and _img_cache:
+            k, v = next(iter(_img_cache.items()))
+            _img_cache.pop(k, None)
+            _img_cache_bytes -= len(v[0])
+        if _img_cache_bytes < 0:
+            _img_cache_bytes = 0
 
 # /api/state 全量数据短缓存：只是聚合本地数据库 + 登录态，本身不打上游，
 # 但每 30 秒一次轮询重复查库、重建 JSON 也浪费；短缓存让前端刷新更轻。
@@ -215,11 +250,24 @@ def login_status(max_age: int = 60, force: bool = False) -> dict:
 
 # ---------------------------------------------------------------- 巡检触发
 def trigger_check(target_filter: str | None = None, source: str = "manual") -> dict:
-    """异步触发一轮巡检，立即返回，不阻塞 HTTP 请求。"""
+    """异步触发一轮巡检，立即返回，不阻塞 HTTP 请求。
+
+    两道闸：
+    1. 线程闸（本函数的 _check_thread）—— 同一时刻只留一个手动巡检线程；
+    2. 锁闸（runner 的非阻塞抢占）—— 调度器正在跑时立刻返回 busy，
+       不排队、不会在别人跑完后再连跑一轮。
+    """
     global _check_thread
     with _check_thread_lock:
         if _check_thread and _check_thread.is_alive():
-            return {"ok": False, "message": "已有巡检在运行中"}
+            return {"ok": False, "busy": True,
+                    "message": "已有巡检在运行中",
+                    "busy_reason": "手动巡检线程仍在运行"}
+        st = runner.current()
+        if st["running"]:
+            return {"ok": False, "busy": True,
+                    "message": st["busy_reason"],
+                    "busy_reason": st["busy_reason"]}
 
         def work():
             _check_thread_state["running"] = True
@@ -227,9 +275,14 @@ def trigger_check(target_filter: str | None = None, source: str = "manual") -> d
             try:
                 cfg = load_cfg()
                 store = Store(DB)
+                # wait=False：即使上面两道闸之间有别的巡检插进来，
+                # 这里也只会立刻返回 busy，不会阻塞线程、不会连跑两轮。
                 res = runner.run_check(cfg, store, target_filter,
-                                       browser_factory=make_browser)
+                                       browser_factory=make_browser,
+                                       wait=False, channel=source)
                 _check_thread_state["last_result"] = res
+                if res.get("busy"):
+                    _check_thread_state["busy_reason"] = res.get("busy_reason") or ""
             except Exception as e:  # noqa: BLE001
                 _check_thread_state["last_result"] = {
                     "ok": False, "error": f"{type(e).__name__}: {e}",
@@ -445,8 +498,12 @@ def fetch_image(url: str) -> tuple[bytes, str] | None:
                             return None
                         cur = nxt
                         continue
-                    data = r.read()
+                    data = r.read(_IMG_MAX_BYTES + 1)
                     ctype = r.headers.get("Content-Type") or "image/jpeg"
+                    # 单张上限：不设的话一个 4MB 的微博原图会被整张读进内存，
+                    # 400 条缓存最坏就是 1.6GB，直接把 2G 上限的容器打爆。
+                    if len(data) > _IMG_MAX_BYTES:
+                        return None
             except urllib.error.HTTPError as e:
                 # 被 _NoRedirect 拦下的 30x 以 HTTPError 抛出
                 if e.code in (301, 302, 303, 307, 308):
@@ -458,12 +515,7 @@ def fetch_image(url: str) -> tuple[bytes, str] | None:
                 raise
             if not ctype.startswith("image/") or not data:
                 return None
-            with _img_cache_lock:
-                # 容量上限：超了就清掉最早插入的一批，避免长期运行内存膨胀
-                if len(_img_cache) >= _IMG_MAX:
-                    for k in list(_img_cache)[: _IMG_MAX // 4]:
-                        _img_cache.pop(k, None)
-                _img_cache[url] = (data, ctype, now)
+            _img_cache_put(url, data, ctype, now)
             return data, ctype
         return None  # 跳数用尽
     except Exception:  # noqa: BLE001
@@ -736,23 +788,35 @@ def _build_state_uncached() -> dict:
     except Exception:  # noqa: BLE001
         payload["notify"] = {"enabled": False, "channels": {}}
     payload["login"] = login_status()
-    # 合并手动触发与调度器两条通道的状态，让页面能看到真实巡检情况
+    # 合并手动触发与调度器两条通道的状态，让页面能看到真实巡检情况。
+    # `running` 以真正的锁状态为准（runner.current()），不再各记一份：
+    # 以前 sched["running"] 在抢锁之前就置 True，会显示"巡检中"但实际在排队。
     sched = {}
     try:
         from . import scheduler
         sched = scheduler.status()
     except Exception:  # noqa: BLE001
         sched = {}
+    cur = runner.current()
     manual_running = _check_thread_state["running"]
+    busy_reason = (cur.get("busy_reason")
+                   or _check_thread_state.get("busy_reason")
+                   or sched.get("busy_reason") or "")
     payload["check"] = {
-        "running": manual_running or bool(sched.get("running")),
+        "running": bool(cur.get("running") or manual_running),
         "manual_running": manual_running,
-        "scheduler_running": bool(sched.get("running")),
-        "started_at": _check_thread_state["started_at"] or sched.get("started_at"),
+        "scheduler_running": bool(cur.get("running") and cur.get("channel") == "scheduler"),
+        "channel": cur.get("channel"),
+        "elapsed_seconds": cur.get("elapsed_seconds", 0),
+        # 新增字段：正在跑 / 刚跳过时的可读原因。前端不认识就忽略，不影响契约。
+        "busy_reason": busy_reason,
+        "started_at": (cur.get("started_at") or _check_thread_state["started_at"]
+                       or sched.get("started_at")),
         "finished_at": _check_thread_state["finished_at"] or sched.get("finished_at"),
         "last_result": _check_thread_state["last_result"] or sched.get("last_result"),
         "scheduler_runs": sched.get("runs", 0),
         "scheduler_errors": sched.get("errors", 0),
+        "scheduler_skipped": sched.get("skipped", 0),
     }
     payload["server_time"] = int(time.time())
     return payload
@@ -761,6 +825,13 @@ def _build_state_uncached() -> dict:
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = "SocialWatch"
+    #: 空串：BaseHTTPRequestHandler 默认会拼上 "Python/3.12.x"，
+    #: 等于向公网扫描器直接公布运行时版本。version_string() 再兜一层。
+    sys_version = ""
+
+    def version_string(self) -> str:
+        """只报产品名，不带 Python 版本与解释器信息。"""
+        return self.server_version
 
     def log_message(self, fmt, *args):  # 静音默认访问日志
         pass
@@ -803,6 +874,21 @@ class Handler(BaseHTTPRequestHandler):
                 "traceback": traceback.format_exc()[-1500:]}
 
     # ---- 鉴权 ----
+    def _client_ip(self) -> str:
+        """真实来源 IP。
+
+        Caddy 用的是 `header_up X-Forwarded-For {remote_host}`（覆盖而非追加），
+        所以第一段就是真实客户端，无法被外部伪造；直连 8891 时没有这个头，
+        回落到 socket 地址（恒为 127.0.0.1）。
+        """
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if xff:
+            return xff
+        try:
+            return self.client_address[0] or "?"
+        except (TypeError, IndexError):
+            return "?"
+
     def _client_token(self) -> str:
         """从请求里取凭证：优先 Bearer，其次 Cookie。
 
@@ -816,10 +902,26 @@ class Handler(BaseHTTPRequestHandler):
         return auth.parse_cookies(self.headers.get("Cookie")).get(auth.COOKIE_NAME, "")
 
     def _auth_ok(self) -> bool:
-        """鉴权是否通过。未配置 token 清单时一律放行（保持原有可用性）。"""
+        """鉴权是否通过。
+
+        三种凭证都认：
+          * Bearer token（App / 脚本）
+          * 签名会话 Cookie（新网页，s1. 前缀）
+          * 裸 token Cookie（升级前登录的网页，兼容用；吊销后立即失效）
+        未配置 auth.json 时一律放行 —— 这是「首次未配置」的既有行为；
+        配置损坏的那条路在 AuthStore 里已经 fail-closed。
+        """
         if not AUTH.enabled():
             return True
-        return AUTH.verify(self._client_token()) is not None
+        h = self.headers.get("Authorization") or ""
+        if h.startswith("Bearer "):
+            return AUTH.verify(h[7:].strip()) is not None
+        cookie = auth.parse_cookies(self.headers.get("Cookie")).get(auth.COOKIE_NAME, "")
+        if not cookie:
+            return False
+        if cookie.startswith(auth.SESSION_PREFIX):
+            return AUTH.verify_session(cookie) is not None
+        return AUTH.verify(cookie) is not None
 
     def _need_auth(self):
         """需要在调用处直接 return 的守卫，返回 True 表示"已拒绝，别再往下走"。"""
@@ -1212,17 +1314,46 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
             if path == "/api/auth/login":
-                # 用 token 换一枚 Cookie，供网页端长期使用。
-                # App 端不走这条路：它直接保存 token 发 Authorization 头。
-                tok = (body.get("token") or self._client_token() or "").strip()
+                # 两种登录方式，都换成一枚**签名会话 Cookie**：
+                #   {"token": "sw_..."}   —— 已有 token 的设备/粘贴登录
+                #   {"password": "..."}   —— 管理员密码（首次启动自动生成）
+                # Cookie 里不再放 token 明文：泄露了也不能当 Bearer 用。
                 if not AUTH.enabled():
                     self._json({"ok": True, "message": "服务未启用鉴权"})
                     return
+                ip = self._client_ip()
+                wait = _LOGIN_GUARD.blocked_for(ip)
+                if wait > 0:
+                    self._json({"ok": False,
+                                "message": f"尝试过于频繁，请 {int(wait) + 1} 秒后再试"},
+                                code=429, extra_headers={"Retry-After": str(int(wait) + 1)})
+                    return
+
+                tok = (body.get("token") or "").strip()
+                if not tok and body.get("password") is not None:
+                    pw = str(body.get("password") or "")
+                    if AUTH.has_password() and AUTH.verify_password(pw):
+                        _LOGIN_GUARD.success(ip)
+                        self._json({"ok": True, "via": "password"}, extra_headers={
+                            "Set-Cookie": auth.cookie_header(AUTH.make_session("admin"))})
+                        return
+                    d = _LOGIN_GUARD.fail(ip)
+                    log.warning("登录失败（密码）来自 %s，连续失败后退避 %.0fs", ip, d)
+                    self._json({"ok": False, "message": "密码无效"}, 401)
+                    return
+
+                if not tok:
+                    tok = self._client_token()
                 if not AUTH.verify(tok):
+                    d = _LOGIN_GUARD.fail(ip)
+                    log.warning("登录失败（token）来自 %s，连续失败后退避 %.0fs", ip, d)
                     self._json({"ok": False, "message": "Token 无效"}, 401)
                     return
-                self._json({"ok": True}, extra_headers={
-                    "Set-Cookie": auth.cookie_header(tok)})
+                _LOGIN_GUARD.success(ip)
+                # 不把 token 明文塞进 Cookie：只发签名会话（30 天）。
+                # 需要立刻踢人时用 /api/auth/logout，或吊销 token 后改密码重启。
+                self._json({"ok": True, "via": "token"}, extra_headers={
+                    "Set-Cookie": auth.cookie_header(AUTH.make_session("token"))})
                 return
 
             if path == "/api/auth/logout":
@@ -1321,10 +1452,65 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._err_payload(e), 500)
 
 
+def bootstrap_auth() -> None:
+    """首次启动的自举：没有 auth.json 时生成管理员密码，并打印一次性入口。
+
+    为什么要有这一步
+    --------------
+    以前第一次部署必须「ssh 进容器 → cli token issue → 复制 40 位 token →
+    回网页粘贴」，既繁琐又容易在公网上把 token 贴错地方。
+    现在启动即生成 24 字符随机密码：
+      * 写入 data/initial_password.txt（0600，可 cat 也可 scp 下来）
+      * 同时打印到容器日志（`docker logs socialwatch | grep 初始密码`）
+      * 可用环境变量 SW_ADMIN_PASSWORD 直接指定，跳过随机生成
+
+    注意：只有 auth.json **完全不存在**时才自举。文件损坏不走这条路 ——
+    那种情况必须 fail-closed，由运维上去 `rm data/auth.json` 或 `cli token passwd`。
+    """
+    if os.environ.get("SW_AUTH_DISABLE_BOOTSTRAP", "").strip() in ("1", "true", "yes"):
+        return
+    env_pw = os.environ.get("SW_ADMIN_PASSWORD", "").strip()
+    try:
+        # 先读一次，顺便拿到 corrupt 标记：损坏的 auth.json 绝不能在这里被覆盖
+        AUTH.enabled()
+        if AUTH.corrupt:
+            print("", flush=True)
+            print("  ⚠️ auth.json 解析失败 —— 已按 fail-closed 拒绝所有请求。", flush=True)
+            print("     修复：修正该文件，或删除它以回到未配置状态。", flush=True)
+            print("", flush=True)
+            return
+        if env_pw:
+            AUTH.set_password(env_pw)
+            print("  管理员密码：使用环境变量 SW_ADMIN_PASSWORD", flush=True)
+            return
+        pw = AUTH.bootstrap()
+    except Exception as e:  # noqa: BLE001
+        log.error("鉴权自举失败：%s", e)
+        return
+    if not pw:
+        return
+    p = config.auth_file().parent / auth.INITIAL_PASSWORD_FILE
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(pw + "\n")
+        os.chmod(p, 0o600)
+    except OSError as e:  # noqa: BLE001
+        log.warning("初始密码文件写入失败（仍可用日志里的密码）：%s", e)
+    print("", flush=True)
+    print("  ── 首次启动：已自动启用鉴权并生成管理员密码 ──", flush=True)
+    print(f"  初始密码：{pw}", flush=True)
+    print(f"  已写入：{p}（权限 600，登录后可删除）", flush=True)
+    print("  登录方式：网页登录框直接粘贴上面的密码；或 `cli token passwd` 改密码", flush=True)
+    print("", flush=True)
+
+
 def serve(host: str = "0.0.0.0", port: int = 8080, with_scheduler: bool = True) -> None:
     # 登录凭证保存后主动清缓存，让平台状态立即刷新
     from . import loginsession
     loginsession.set_saved_callback(invalidate_login_cache)
+
+    bootstrap_auth()
 
     if with_scheduler:
         from . import scheduler

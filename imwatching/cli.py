@@ -112,15 +112,20 @@ def _collect_people(store, target, data, browser, opts, browser_box=None):
 
 
 def check_one(store: Store, target: dict, browser_box: dict) -> tuple[str, str, list[dict]]:
-    """返回 (status, message, events)"""
+    """返回 (status, message, events)
+
+    status 取值 ok / warn / error。warn = 主数据采到了，但有降级
+    （曲目列表为空、关注列表失败等），前端会显示成「部分失败」。
+    """
     t0 = time.time()
     plat = target["platform"]
     name = target.get("name") or target["id"]
     try:
         opts = target.get("options") or {}
+        degrade: list[str] = []
         if plat == "netease":
             data = collect_netease(target)
-            events = engine.watch_netease(store, target, data)
+            events = engine.watch_netease(store, target, data, anomalies=degrade)
             msg = f"{data['nickname']}：{len(data['playlists'])} 个歌单"
         else:
             br = browser_box.get("browser")
@@ -141,9 +146,14 @@ def check_one(store: Store, target: dict, browser_box: dict) -> tuple[str, str, 
         if arch:
             msg += " | " + arch
 
+        status = "ok"
+        if degrade:
+            status = "warn"
+            msg += " | 采集降级：" + "; ".join(degrade)
         store.add_events(events)
-        store.log_run(f"{plat}:{target['id']}", plat, "ok", msg, int((time.time() - t0) * 1000))
-        return "ok", msg, events
+        store.log_run(f"{plat}:{target['id']}", plat, status, msg,
+                      int((time.time() - t0) * 1000))
+        return status, msg, events
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
         store.log_run(f"{plat}:{target['id']}", plat, "error", err, int((time.time() - t0) * 1000))
@@ -161,39 +171,40 @@ def _archive_content(target: dict, data: dict, br, opts: dict) -> str:
         return ""
     if not (opts.get("archive", True)):
         return ""
+    conn = None
+    page = None
     try:
         from .core import archive as arc
         from .core import archive_collect as collector
         from . import config as _cfg
 
         target_key = f"{plat}:{target['id']}"
+        # 连接与页面都进 finally：以前 conn.close() 写在 try 之后，
+        # page.goto 超时或采集器抛错时连接永不关闭，WAL 一直被持有，
+        # 多轮失败后就会 database is locked + 磁盘膨胀。
         conn = arc.connect(_cfg.DB)
         page = br.new_page()
-        try:
-            if plat == "weibo":
-                page.goto(f"https://weibo.com/u/{target['id']}",
-                          wait_until="domcontentloaded", timeout=40000)
-                page.wait_for_timeout(1800)
-                st = collector.collect_weibo(page, target_key, target["id"], conn,
-                                             _cfg.archive_root())
-                dead = collector.probe_deleted(page, conn, target_key, "weibo")
-            elif plat == "douyin":
-                # 必须先落在 douyin.com 页面上下文，作品接口的 fetch 才带得上
-                # 站点 cookie / UA；用户主页本身也会被抖音风控校验。
-                page.goto(f"https://www.douyin.com/user/{target['id']}",
-                          wait_until="domcontentloaded", timeout=45000)
-                page.wait_for_timeout(2500)
-                st = collector.collect_douyin(page, target_key, target["id"], conn,
-                                              _cfg.archive_root())
-                dead = 0
-            else:
-                st = collector.collect_xiaohongshu(page, target_key, target["id"],
-                                                   conn, _cfg.archive_root())
-                dead = 0
-        finally:
-            page.close()
+        if plat == "weibo":
+            page.goto(f"https://weibo.com/u/{target['id']}",
+                      wait_until="domcontentloaded", timeout=40000)
+            page.wait_for_timeout(1800)
+            st = collector.collect_weibo(page, target_key, target["id"], conn,
+                                         _cfg.archive_root())
+            dead = collector.probe_deleted(page, conn, target_key, "weibo")
+        elif plat == "douyin":
+            # 必须先落在 douyin.com 页面上下文，作品接口的 fetch 才带得上
+            # 站点 cookie / UA；用户主页本身也会被抖音风控校验。
+            page.goto(f"https://www.douyin.com/user/{target['id']}",
+                      wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2500)
+            st = collector.collect_douyin(page, target_key, target["id"], conn,
+                                          _cfg.archive_root())
+            dead = 0
+        else:
+            st = collector.collect_xiaohongshu(page, target_key, target["id"],
+                                               conn, _cfg.archive_root())
+            dead = 0
         conn.commit()
-        conn.close()
         bits = [f"归档 {st['posts']} 条(新 {st['new']})",
                 f"图 {st['media_saved']} 张"]
         if st.get("music_saved"):
@@ -212,7 +223,24 @@ def _archive_content(target: dict, data: dict, br, opts: dict) -> str:
             bits.append(f"{st['media_bytes'] / 1024 / 1024:.1f}MB")
         return "归档：" + " ".join(bits)
     except Exception as e:  # noqa: BLE001
+        # 归档是增强功能：失败不抛给上层，但必须把资源收干净
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         return f"归档失败({type(e).__name__})"
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 
@@ -542,22 +570,44 @@ def cmd_token(args):
 
     if act == "issue":
         try:
-            tok = store.issue(args.name, getattr(args, "note", "") or "")
+            tok = store.issue(args.name, getattr(args, "note", "") or "",
+                              days=getattr(args, "days", 180))
         except ValueError as e:
             print(f"失败：{e}")
             return
         print("已签发。这串 Token **只显示这一次**，请立刻保存：\n")
         print(f"  {tok}\n")
         print("用法：")
-        print("  网页端 —— 打开看板，粘贴到登录框")
+        print("  网页端 —— 打开看板，粘贴到登录框（或直接用管理员密码登录）")
         print(f"  App/脚本 —— 请求头 Authorization: Bearer {tok[:12]}…")
         print(f"  存于 {config.auth_file()}（仅哈希，明文不留存）")
+        return
+
+    if act == "passwd":
+        pw = (getattr(args, "password", "") or "").strip()
+        if not pw:
+            import secrets as _secrets
+            pw = _secrets.token_urlsafe(18)
+            print("未指定 --password，已生成随机密码：\n")
+            print(f"  {pw}\n")
+        store.set_password(pw)
+        print("管理员密码已更新。网页登录框直接粘贴密码即可换取 Cookie。")
+        return
+
+    if act == "show-password":
+        p = config.auth_file().parent / "initial_password.txt"
+        if p.exists():
+            print(p.read_text(encoding="utf-8").strip())
+            print(f"\n（来自 {p}，登录成功后可删除该文件）")
+        else:
+            print(f"{p} 不存在。用 `cli token passwd` 重置密码。")
         return
 
     if act == "list":
         rows = store.public_list()
         if not rows:
-            print("还没有任何 Token。用 `cli.py token issue --name 名字` 签发。")
+            print("还没有任何 Token。用 `cli token issue --name 名字` 签发，"
+                  "或直接用管理员密码登录网页。")
             return
         state = "已启用" if store.enabled() else "已关闭"
         print(f"鉴权{state}，共 {len(rows)} 枚：\n")
@@ -565,8 +615,12 @@ def cmd_token(args):
             created = time.strftime("%Y-%m-%d %H:%M", time.localtime(t.get("created_at") or 0))
             used = ("从未使用" if not t.get("last_used_at")
                     else time.strftime("%Y-%m-%d %H:%M", time.localtime(t["last_used_at"])))
+            exp = t.get("expires_at") or 0
+            exp_s = ("永不过期" if not exp else
+                     ("已过期 " if t.get("expired") else "到期 ") +
+                     time.strftime("%Y-%m-%d", time.localtime(exp)))
             note = f"  {t['note']}" if t.get("note") else ""
-            print(f"  {t['name']:<22} 签发 {created}  最近使用 {used}{note}")
+            print(f"  {t['name']:<22} 签发 {created}  最近使用 {used}  {exp_s}{note}")
         return
 
     if act == "revoke":
@@ -584,10 +638,11 @@ def cmd_token(args):
         return
 
     if act == "enable":
-        if store.enable():
-            print("已重新启用鉴权。")
-        else:
-            print("无法启用：还没有任何 Token，先 issue 一枚。")
+        store.enable()
+        print("已启用鉴权（fail-closed）。")
+        if not store.public_list() and not store.has_password():
+            print("⚠️ 当前既没有 token 也没有管理员密码 —— 所有人都进不来。")
+            print("   立刻用 `cli token passwd` 设一个密码，或 `cli token issue` 签一枚。")
         return
 
     print(f"未知操作：{act}")
@@ -597,11 +652,15 @@ def main():
     p = argparse.ArgumentParser(description="社媒账号监控")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("token", help="管理访问 Token（签发/列出/吊销）")
-    sp.add_argument("action", choices=["issue", "list", "revoke", "enable", "disable"])
+    sp = sub.add_parser("token", help="管理访问 Token / 管理员密码")
+    sp.add_argument("action", choices=["issue", "list", "revoke", "enable", "disable",
+                                       "passwd", "show-password"])
     sp.add_argument("--name", "-n", default="",
                     help="Token 名称，如 iphone-14pro / macbook-web（issue/revoke 用）")
     sp.add_argument("--note", default="", help="备注，如「主力机 App」")
+    sp.add_argument("--days", type=int, default=180,
+                    help="Token 有效期（天），0 = 永不过期，默认 180")
+    sp.add_argument("--password", default="", help="passwd 用：新密码；留空则随机生成")
     sp.set_defaults(func=cmd_token)
 
     sp = sub.add_parser("login", help="登录某平台，保存 cookie")

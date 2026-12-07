@@ -12,46 +12,67 @@ def _diff_sets(old: set[str], new: set[str]) -> tuple[list[str], list[str], list
     return added, removed, kept
 
 
-def watch_netease(store, target: dict, data: dict) -> list[dict]:
-    """歌单增删比对 + 关注/粉丝数比对。返回事件列表。"""
+def watch_netease(store, target: dict, data: dict,
+                  anomalies: list[str] | None = None) -> list[dict]:
+    """歌单增删比对 + 关注/粉丝数比对。返回事件列表。
+
+    anomalies: 传入列表时，采集降级（空列表/空歌单集合）的原因会追加进去，
+    由调用方写进 run_log 的 message 并标 warn。不传则静默忽略。
+
+    为什么要有降级判定
+    ----------------
+    上游风控/未登录时，曲目接口常常不报错、直接返回空数组。旧逻辑会认为
+    "101 首全被删了"，一次性写出上百条 track_removed 并覆盖基线；下一轮
+    恢复后又全部变成 track_added —— 这就是历史上有过的「假事件风暴」。
+    现在的约定：**旧基线非空而本轮为空** → 视为采集异常，不生成事件、
+    也不覆盖基线（基线只在本轮真的拿到数据时才前进）。
+    """
     target_key = f"netease:{target['id']}"
     opts = target.get("options") or {}
     watch = opts.get("watch_playlists", "all")
     ignore_empty = opts.get("ignore_empty", True)
+    notes = anomalies if anomalies is not None else []
 
     events: list[dict] = []
-    seen_playlist_ids = {p["id"] for p in data["playlists"]}
+    playlists = data.get("playlists") or []
+    seen_playlist_ids = {p["id"] for p in playlists}
 
     # 关注数 / 粉丝数：对方设隐私时列表读不到，但数字仍然可读，
     # 所以走数值型比对，和微博/抖音一致。
     events.extend(watch_counts(store, target, data,
                                metrics=["followers", "following"]))
-    # 记录真实人数，报告里展示（隐私用户也能看到正确数字）
+    # 记录真实人数，报告里展示（隐私用户也能看到正确数字）。
+    # 只有真的读到数字才落快照：旧代码用 `or 0`，一次读取失败就会写入 0，
+    # 卡片上闪一下 0 再弹回去，看起来像"粉丝清零"。
     account_detail = {"nickname": data.get("nickname")}
     if data.get("avatar"):
         account_detail["avatar"] = data["avatar"]
-    store.add_snapshot(target_key, "netease", "__account__", "following_total",
-                       int(data.get("following") or 0), account_detail)
-    store.add_snapshot(target_key, "netease", "__account__", "followers_total",
-                       int(data.get("followers") or 0), account_detail)
+    if data.get("following") is not None:
+        store.add_snapshot(target_key, "netease", "__account__", "following_total",
+                           int(data.get("following") or 0), account_detail)
+    if data.get("followers") is not None:
+        store.add_snapshot(target_key, "netease", "__account__", "followers_total",
+                           int(data.get("followers") or 0), account_detail)
 
     # 歌单本身的增删
     known = store.last_snapshot(target_key, "__playlist_set__", "count")
     old_set = set((known or {}).get("detail", {}).get("ids", [])) if known else None
 
-    for p in data["playlists"]:
+    for p in playlists:
         pid = p["id"]
         if watch != "all" and pid not in watch:
             continue
-        ids = p["track_ids"]
-        if ignore_empty and not ids:
-            # 仍然记录数量，避免歌单被清空却看不到
-            pass
+        ids = p.get("track_ids") or []
+        if p.get("degraded"):
+            # 采集器已自行标记本轮数据不可信（如接口 code!=200 被兜成空），
+            # 一律不动基线、不出事件。
+            notes.append(f"《{p.get('name') or pid}》{p.get('error') or '采集不完整'}")
+            continue
 
         prev = store.last_snapshot(target_key, pid, "tracks")
         prev_ids = set(prev["detail"].get("track_ids", [])) if prev else None
 
-        track_detail = {"name": p["name"], "track_ids": ids, "songs": p["songs"]}
+        track_detail = {"name": p["name"], "track_ids": ids, "songs": p.get("songs") or {}}
         if p.get("cover"):
             track_detail["cover"] = p["cover"]
 
@@ -60,10 +81,16 @@ def watch_netease(store, target: dict, data: dict) -> list[dict]:
             store.add_snapshot(target_key, "netease", pid, "tracks", len(ids), track_detail)
             continue
 
+        if ignore_empty and not ids and prev_ids:
+            # 旧基线非空、本轮为空 → 采集降级。不生成 removed、不覆盖基线。
+            notes.append(f"《{p.get('name') or pid}》曲目列表返回为空（疑似采集降级），已保留基线")
+            continue
+
         if prev_ids != set(ids):
             added, removed, _ = _diff_sets(prev_ids, set(ids))
+            songs = p.get("songs") or {}
             for sid in added:
-                s = p["songs"].get(sid, {})
+                s = songs.get(sid, {})
                 events.append({
                     "target_key": target_key, "platform": "netease", "scope": pid,
                     "scope_name": p["name"], "event_type": "track_added",
@@ -71,37 +98,42 @@ def watch_netease(store, target: dict, data: dict) -> list[dict]:
                     "item_extra": {"artists": s.get("artists"), "album": s.get("album")},
                 })
             for sid in removed:
-                s = p["songs"].get(sid) or (prev["detail"].get("songs") or {}).get(sid) or {}
+                s = songs.get(sid) or (prev["detail"].get("songs") or {}).get(sid) or {}
                 events.append({
                     "target_key": target_key, "platform": "netease", "scope": pid,
                     "scope_name": p["name"], "event_type": "track_removed",
                     "item_type": "song", "item_id": sid, "item_name": s.get("name"),
                     "item_extra": {"artists": s.get("artists"), "album": s.get("album")},
                 })
-            store.add_snapshot(target_key, "netease", pid, "tracks", len(ids), track_detail)
-        else:
-            # 歌曲没变也更新快照，这样歌单里的歌曲列表始终是最新的
-            store.add_snapshot(target_key, "netease", pid, "tracks", len(ids), track_detail)
+        # 歌曲变了没变都更新快照，保证歌单里的歌曲列表始终是最新的。
+        # 注意：只有走到这里（数据可信）才写，降级分支在上面已 continue。
+        store.add_snapshot(target_key, "netease", pid, "tracks", len(ids), track_detail)
 
     # 歌单集合增删
-    if old_set is not None:
-        new_set = seen_playlist_ids
-        names = {p["id"]: p["name"] for p in data["playlists"]}
-        for pid in [x for x in new_set if x not in old_set]:
-            events.append({
-                "target_key": target_key, "platform": "netease", "scope": "__playlist_set__",
-                "event_type": "playlist_added", "item_type": "playlist",
-                "item_id": pid, "item_name": names.get(pid),
-            })
-        for pid in [x for x in old_set if x not in new_set]:
-            events.append({
-                "target_key": target_key, "platform": "netease", "scope": "__playlist_set__",
-                "event_type": "playlist_removed", "item_type": "playlist",
-                "item_id": pid, "item_name": None,
-            })
-    store.add_snapshot(target_key, "netease", "__playlist_set__", "count",
-                       len(seen_playlist_ids), {"ids": sorted(seen_playlist_ids),
-                                                "names": {p["id"]: p["name"] for p in data["playlists"]}})
+    if old_set is not None and old_set and not seen_playlist_ids:
+        # 整个歌单列表返回空：多半是登录态/风控导致接口降级，
+        # 既不能判"所有歌单都被删"，也不能拿空集合覆盖基线。
+        notes.append(f"歌单列表返回为空（原有 {len(old_set)} 个），已保留基线")
+    else:
+        if old_set is not None:
+            new_set = seen_playlist_ids
+            names = {p["id"]: p["name"] for p in playlists}
+            for pid in [x for x in new_set if x not in old_set]:
+                events.append({
+                    "target_key": target_key, "platform": "netease", "scope": "__playlist_set__",
+                    "event_type": "playlist_added", "item_type": "playlist",
+                    "item_id": pid, "item_name": names.get(pid),
+                })
+            for pid in [x for x in old_set if x not in new_set]:
+                events.append({
+                    "target_key": target_key, "platform": "netease", "scope": "__playlist_set__",
+                    "event_type": "playlist_removed", "item_type": "playlist",
+                    "item_id": pid, "item_name": None,
+                })
+        store.add_snapshot(target_key, "netease", "__playlist_set__", "count",
+                           len(seen_playlist_ids),
+                           {"ids": sorted(seen_playlist_ids),
+                            "names": {p["id"]: p["name"] for p in playlists}})
     return events
 
 

@@ -81,13 +81,21 @@ def _playlist_details(store, cfg: dict) -> list[dict]:
         gone_ids = [pid for pid in per_scope if pid not in alive]
         gone_ids.sort(key=lambda p: per_scope[p]["captured_at"], reverse=True)
 
+        # 一次查询、按 scope 分桶。
+        # 以前这行写在 pid 循环里：N 个歌单 = N 次「最近 2000 条事件」查询，
+        # 每条还要 json.loads(item_extra)，而 /api/state 每 30 秒被轮询一次。
+        # 歌单越多越慢，且各次查询结果几乎完全重叠，纯属重复劳动。
+        evs_by_scope: dict[str, list[dict]] = {}
+        for e in store.recent_events(limit=2000, target_key=key):
+            if e.get("event_type") in ("track_added", "track_removed"):
+                evs_by_scope.setdefault(e.get("scope") or "", []).append(e)
+
         for pid in list(ids) + gone_ids:
             gone = pid not in alive
             snap = per_scope.get(pid)
             track_count = snap["value"] if snap else 0
             snap_detail = (snap or {}).get("detail") or {}
-            evs = [e for e in store.recent_events(limit=2000, target_key=key)
-                   if e.get("scope") == pid]
+            evs = evs_by_scope.get(pid) or []
             row = {
                 "target_key": key,
                 "target": t.get("name") or t["id"],

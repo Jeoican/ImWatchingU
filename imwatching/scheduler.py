@@ -30,7 +30,8 @@ _stop = threading.Event()
 
 # 供 Web 端读取：最近一次调度巡检的结果与时间
 _status: dict = {"running": False, "started_at": None, "finished_at": None,
-                 "last_result": None, "runs": 0, "errors": 0}
+                 "last_result": None, "runs": 0, "errors": 0,
+                 "skipped": 0, "busy_reason": ""}
 
 
 def status() -> dict:
@@ -71,14 +72,28 @@ def tick() -> None:
         _status["running"] = True
         _status["started_at"] = int(time.time())
     try:
-        res = runner.run_check(cfg, store, browser_factory=_make_browser)
+        # wait=False：手动巡检正在跑时直接跳过本轮，不排队。
+        # 以前这里是阻塞调用，会在手动巡检结束后紧接着再跑一整轮，
+        # 既重复打上游，也让「立即巡检」看起来卡了很久。
+        res = runner.run_check(cfg, store, browser_factory=_make_browser,
+                               wait=False, channel="scheduler")
+        if res.get("busy"):
+            with _status_lock:
+                _status["running"] = False
+                _status["last_result"] = res
+                _status["skipped"] += 1
+                _status["busy_reason"] = res.get("busy_reason") or ""
+            print(f"[scheduler] 跳过本轮：{res.get('busy_reason') or '已有巡检在运行'}",
+                  flush=True)
+            return
         with _status_lock:
             _status["last_result"] = res
             _status["runs"] += 1
+            _status["busy_reason"] = ""
         print(f"[scheduler] 巡检完成：{res['total_events']} 条变更，"
               f"耗时 {res['duration_ms']}ms", flush=True)
         for r in res["results"]:
-            icon = "✅" if r["status"] == "ok" else "❌"
+            icon = {"ok": "✅", "warn": "⚠️"}.get(r["status"], "❌")
             print(f"   {icon} [{r['platform']}] {r['target']} — {r['message']}", flush=True)
         for ch, st in ((res.get("notify") or {}).get("channels") or {}).items():
             if not st.get("ok") and not st.get("skipped"):
