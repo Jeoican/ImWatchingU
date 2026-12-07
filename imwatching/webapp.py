@@ -248,6 +248,83 @@ def login_status(max_age: int = 60, force: bool = False) -> dict:
         return data
 
 
+#: 采集消息里出现这些词，就认定是「凭证/会话」问题，而不是网络或页面改版
+_LOGIN_FAIL_HINTS = (
+    "登录态已失效", "登录失效", "登录已过期", "重新扫码登录", "请重新登录",
+    "未登录", "会话失效", "会话已过期", "cookie 失效", "cookie失效",
+    "not logged in", "login required", "need login",
+)
+
+
+def collection_health(limit: int = 200) -> dict[str, dict]:
+    """各平台「最近一次真实采集」的结果，作为登录徽章的事实依据。
+
+    只查 cookie 会误报：小红书的 id_token 还在、会话已经失效时，
+    cookie_status() 依然返回 True，而每轮巡检都在报「登录态已失效」。
+    徽章必须与巡检同源，否则用户以为一切正常，实际一条数据都没采到。
+
+    数据取自 run_log（SQLite，重启不丢），每个平台只留最新一条。
+    """
+    try:
+        rows = Store(DB).last_runs(limit=limit)
+    except Exception as e:  # noqa: BLE001
+        log.debug("读取采集结果失败：%s", e)
+        return {}
+    newest: dict[str, dict] = {}
+    for r in rows:                       # last_runs 已按 ran_at 倒序
+        plat = r.get("platform")
+        if plat and plat not in newest:
+            newest[plat] = r
+    out: dict[str, dict] = {}
+    for plat, r in newest.items():
+        msg = str(r.get("message") or "")
+        low = msg.lower()
+        failed = r.get("status") == "error"
+        out[plat] = {
+            "status": r.get("status"),
+            "message": msg[:300],
+            "ran_at": int(r.get("ran_at") or 0),
+            "login_fail": failed and any(h.lower() in low for h in _LOGIN_FAIL_HINTS),
+        }
+    return out
+
+
+def apply_collection_health(login: dict) -> dict:
+    """把「最近一次采集失败」如实反映到登录徽章上（前端零改动）。
+
+    规则：
+      * cookie 说有、但最近一次采集因登录态失败 → 该平台置 False，
+        前端已有的逻辑会渲染成「需登录 / 未登录（无法采集）」，不再假装正常；
+      * 那次失败之后用户又保存过登录（state.json 更新）→ 旧失败作废，
+        保持 True，避免「刚扫码重登却仍显示未登录」；
+      * 非登录类失败（网络、页面结构变化）不动布尔值，只记进 `_stale`，
+        免得一次超时就把徽章打成未登录。
+    新增的 `_stale` 是纯附加字段，旧前端不读也不受影响。
+    """
+    health = collection_health()
+    out = dict(login or {})
+    if out.get("_checking"):
+        # 正在检测浏览器，前端显示「检测中」，此时不叠加采集结论
+        return out
+    try:
+        state_mtime = int(STATE_FILE.stat().st_mtime)
+    except OSError:
+        state_mtime = 0
+    stale: dict[str, dict] = {}
+    for plat, h in health.items():
+        if not h.get("login_fail"):
+            continue
+        if state_mtime and state_mtime > h["ran_at"]:
+            # 失败之后才重新登录的：结论已过期，等下一轮巡检确认
+            continue
+        stale[plat] = {"message": h["message"], "ran_at": h["ran_at"]}
+        if plat in out:
+            out[plat] = False
+    if stale:
+        out["_stale"] = stale
+    return out
+
+
 # ---------------------------------------------------------------- 巡检触发
 def trigger_check(target_filter: str | None = None, source: str = "manual") -> dict:
     """异步触发一轮巡检，立即返回，不阻塞 HTTP 请求。
@@ -787,7 +864,7 @@ def _build_state_uncached() -> dict:
         payload["notify"] = notify.status(cfg)
     except Exception:  # noqa: BLE001
         payload["notify"] = {"enabled": False, "channels": {}}
-    payload["login"] = login_status()
+    payload["login"] = apply_collection_health(login_status())
     # 合并手动触发与调度器两条通道的状态，让页面能看到真实巡检情况。
     # `running` 以真正的锁状态为准（runner.current()），不再各记一份：
     # 以前 sched["running"] 在抢锁之前就置 True，会显示"巡检中"但实际在排队。
@@ -833,6 +910,24 @@ class Handler(BaseHTTPRequestHandler):
         """只报产品名，不带 Python 版本与解释器信息。"""
         return self.server_version
 
+    #: HEAD 请求标记：为 True 时只发响应头，正文一律不写。
+    _head_only = False
+
+    def do_HEAD(self):  # noqa: N802
+        """HEAD 复用 GET 的路由与状态码，只是不回正文。
+
+        BaseHTTPRequestHandler 默认没有 do_HEAD，请求直接 501。浏览器不受
+        影响，但探活工具（Uptime Kuma / 各类 uptime 监控 / k8s probe）默认
+        用 HEAD 探 `/`，会把「服务正常」判成「服务异常」。这里走同一条
+        路由，保证 HEAD 与 GET 的状态码、Content-Length 完全一致。
+        """
+        self._head_only = True
+        try:
+            self.do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            # 探针提前掐断连接是常态，不必记错误
+            pass
+
     def log_message(self, fmt, *args):  # 静音默认访问日志
         pass
 
@@ -845,6 +940,9 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
+        if self._head_only:
+            # HEAD：头已发完（含 Content-Length），正文必须一个字节都不写
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -993,6 +1091,10 @@ class Handler(BaseHTTPRequestHandler):
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{st.st_size}")
         self.end_headers()
+
+        if self._head_only:
+            # HEAD 只要头：不打开文件、不进分块循环
+            return
 
         # 分块读写：一张 7MB 的原图整读进内存 × 并发数会顶爆容器
         try:
