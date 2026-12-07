@@ -91,6 +91,12 @@ h1{font-size:21px;font-weight:600;letter-spacing:-.3px}
   padding:2px 0;align-self:flex-start;user-select:none}
 .plrow2 .chg .more:hover{color:var(--accent)}
 .plrow2 .chg.folded .line2.extra{display:none}
+/* 已消失的歌单：留在列表里，但视觉降级 + 划掉名称 + 明确标注 */
+.plrow2.gone{opacity:.75}
+.plrow2.gone .nm{color:var(--muted);text-decoration:line-through}
+.plrow2 .pgone{font-size:10.5px;padding:0 5px;border-radius:4px;
+  color:var(--del);border:1px solid #c9e0d2;flex:0 0 auto}
+.plrow2 .gone-note{font-size:11.5px;color:var(--muted);padding:3px 0 2px}
 
 .headline{display:flex;gap:8px;margin:14px 0 4px;flex-wrap:nowrap}
 .headline .hl{flex:1 1 0;min-width:0}
@@ -887,7 +893,11 @@ const PL_FOLD_AT = 5;
 function playlistDetailHTML(c){
   const pls=c.playlists||[];
   if(!pls.length) return "";
+  const p2=n=>String(n).padStart(2,"0");
+  const fmt=ts=>{const t=new Date(ts*1000);
+    return `${p2(t.getMonth()+1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`};
   return `<div class="plist">${pls.map((pl,pi)=>{
+    const gone=pl.state==="gone";
     const addRows=(pl.added||[]).map(n=>`<div class="line2"><span class="ar add">新增</span>
       <span class="sng">${esc(n)}</span></div>`);
     const remRows=(pl.removed||[]).map(n=>`<div class="line2"><span class="ar del">移除</span>
@@ -897,9 +907,7 @@ function playlistDetailHTML(c){
       const x=e.item_extra||{};
       const ar=e.event_type==="track_added"?"add":"del";
       const tag=e.event_type==="track_added"?"新增":"移除";
-      const ts=new Date(e.detected_at*1000);
-      const p2=n=>String(n).padStart(2,"0");
-      const when=`${p2(ts.getMonth()+1)}-${p2(ts.getDate())} ${p2(ts.getHours())}:${p2(ts.getMinutes())}`;
+      const when=fmt(e.detected_at);
       const who=x.artists?` <span class="who">${esc(x.artists)}</span>`:"";
       return `<div class="line2"><span class="ar ${ar}">${tag}</span>
         <span class="sng">${esc(e.item_name||e.item_id)}</span>${who}
@@ -908,7 +916,22 @@ function playlistDetailHTML(c){
 
     let body;
     let tail="";
-    if(!rows.length){
+    if(gone){
+      // 已消失：保留在列表里，但明确标注状态与最后可见时间。
+      // 删掉和改成私密在公开页上是同一个现象，所以只陈述事实，不猜原因。
+      tail=`<span class="pgone">已消失</span>`;
+      const songs=pl.last_songs||[];
+      const note=`<div class="gone-note">最后一次采到 ${pl.gone_at?fmt(pl.gone_at):"—"} · 平台上已删除或设为私密，外部无法区分</div>`;
+      let list="";
+      if(songs.length){
+        const f=songs.length>PL_FOLD_AT;
+        const html=songs.map((s,i)=>`<div class="line2${f&&i>=PL_FOLD_AT?" extra":""}">
+          <span class="sng">${esc(s)}</span></div>`).join("");
+        const more=f?`<span class="more" data-fold="pl${pi}">展开全部 ${songs.length} 首 ▾</span>`:"";
+        list=`<div class="chg${f?" folded":""}" data-pl="${pi}">${html}${more}</div>`;
+      }
+      body=note+list;
+    }else if(!rows.length){
       // 无变更：提示直接放在首行右侧，不额外占一行，避免白撑高
       tail=`<span class="none">暂无增删</span>`;
       body="";
@@ -919,7 +942,7 @@ function playlistDetailHTML(c){
       const more=folded?`<span class="more" data-fold="pl${pi}">展开全部 ${rows.length} 条 ▾</span>`:"";
       body=`<div class="chg${folded?" folded":""}" data-pl="${pi}">${html}${more}</div>`;
     }
-    return `<div class="plrow2">
+    return `<div class="plrow2${gone?" gone":""}">
       <div class="pltop">
         ${coverHTML(pl.cover)}<span class="nm">${esc(pl.name)}</span>
         ${tail}<span class="cnt">${Number(pl.track_count).toLocaleString()} 首</span>

@@ -57,6 +57,11 @@ def _playlist_details(store, cfg: dict) -> list[dict]:
 
     歌单集合从 __playlist_set__ 快照拿（含 id → 名称映射），
     歌曲数与日志从各 scope 的快照和事件拿。
+
+    已经消失的歌单不会随风而去：只要历史上采过，就仍然列出来，标成 gone。
+    原因是「歌单被删」和「歌单改成私密」在公开页上完全一样——都表现为
+    从列表里消失，外部无法区分。所以这里只标注状态与最后一次可见时间，
+    不猜原因，也不把记录删掉。
     """
     out: list[dict] = []
     for t in (cfg.get("targets") or []):
@@ -69,27 +74,41 @@ def _playlist_details(store, cfg: dict) -> list[dict]:
         detail = set_snap.get("detail") or {}
         ids = detail.get("ids") or []
         names = detail.get("names") or {}
+        alive = set(ids)
 
-        for pid in ids:
-            snap = store.last_snapshot(key, pid, "tracks")
+        # 每个 scope 的最后一次曲目快照（含已不在当前集合里的那些）
+        per_scope = {s["scope"]: s for s in store.latest_scopes(key, "tracks")}
+        gone_ids = [pid for pid in per_scope if pid not in alive]
+        gone_ids.sort(key=lambda p: per_scope[p]["captured_at"], reverse=True)
+
+        for pid in list(ids) + gone_ids:
+            gone = pid not in alive
+            snap = per_scope.get(pid)
             track_count = snap["value"] if snap else 0
+            snap_detail = (snap or {}).get("detail") or {}
             evs = [e for e in store.recent_events(limit=2000, target_key=key)
                    if e.get("scope") == pid]
-            snap_detail = snap.get("detail") or {}
-            # 注意：这里刻意不返回 songs（全量歌曲表）。
-            # 1033 首的歌单该字段单份 86KB，占 /api/state 体积 99%，
-            # 而前端从未渲染它——它只服务于采集侧的 diff，不需要出接口。
-            out.append({
+            row = {
                 "target_key": key,
                 "target": t.get("name") or t["id"],
                 "scope": pid,
                 "name": names.get(pid) or snap_detail.get("name") or pid,
                 "cover": _https(snap_detail.get("cover")),
                 "track_count": track_count,
+                "state": "gone" if gone else "alive",
                 "added": [e["item_name"] for e in evs if e["event_type"] == "track_added"],
                 "removed": [e["item_name"] for e in evs if e["event_type"] == "track_removed"],
                 "events": evs[:40],
-            })
+            }
+            if gone:
+                # 最后一次采到它是什么时候，以及当时收录了哪些歌
+                row["gone_at"] = snap["captured_at"] if snap else None
+                songs = (snap_detail.get("songs") or {})
+                row["last_songs"] = [
+                    " · ".join(x for x in (s.get("name"), s.get("artists")) if x)
+                    for s in list(songs.values())[:300]
+                ]
+            out.append(row)
     return out
 
 
@@ -123,10 +142,12 @@ def collect_payload(store, cfg: dict, event_limit: int = 800,
             if pf or pn:
                 stats.append(("人员变动", pf + pn, "add"))
             # 头部显示歌单数 / 歌曲总数 / 关注数 / 粉丝数
+            # 已消失的歌单仍留在列表里供查看，但不计入"当前歌单数"
             pls = pl_by_target.get(key, [])
-            head = {"歌单": len(pls)} if pls else None
+            live_pls = [p for p in pls if p.get("state") != "gone"]
+            head = {"歌单": len(live_pls)} if live_pls else None
             if head:
-                head["歌曲"] = sum(p["track_count"] for p in pls)
+                head["歌曲"] = sum(p["track_count"] for p in live_pls)
             snap_f = store.last_snapshot(key, "__account__", "followers")
             snap_g = store.last_snapshot(key, "__account__", "following")
             if snap_f or snap_g:

@@ -389,6 +389,7 @@ launchctl list | grep socialwatch
 - **Xiaohongshu always requires login**, and its session expires every few weeks. When it does, every run fails with "session expired" until you re-scan the QR code.
 - **Douyin's `sec_uid` is not the @handle.** Use `imwatching resolve` on a profile URL.
 - **Per-user diffs are NetEase and Weibo only.** Douyin and Xiaohongshu have no working list collector, so `people` on those platforms is noise — leave it out.
+- **A vanished playlist is kept, not dropped.** Deleting a playlist and making it private look identical from the outside, so the playlist stays in the list with a `gone` badge, its last known track list and the time it was last seen — and stops counting toward the playlist total.
 - **A cleared playlist looks like a mass deletion.** That is the correct reading of a real clear, but a transient empty response from upstream looks identical; if you see hundreds of removals and then the same tracks added back an hour later, check the playlist by hand before believing it.
 - **NetEase occasionally withholds a track name** for signed-out visitors; the entry then shows `歌曲(id 12345)` with the id still correct.
 - **Big follower lists are capped, not fully read.** A ten-million-follower account cannot be enumerated; the log always states how many entries were actually read.
